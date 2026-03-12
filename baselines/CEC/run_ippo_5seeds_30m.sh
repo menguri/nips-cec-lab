@@ -7,7 +7,7 @@ if [[ -n "${PYTHONPATH:-}" ]]; then
 fi
 unset PYTHONPATH
 
-CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-7}"
+CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-1}"
 export CUDA_VISIBLE_DEVICES
 echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 
@@ -17,6 +17,23 @@ echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${REPO_ROOT}"
+
+# Allow override, otherwise prefer ./.venv first, then ./venv.
+if [[ -n "${PYTHON_BIN:-}" ]]; then
+  if [[ ! -x "${PYTHON_BIN}" ]]; then
+    echo "[ERROR] PYTHON_BIN is set but not executable: ${PYTHON_BIN}"
+    exit 1
+  fi
+elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+  PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+elif [[ -x "${REPO_ROOT}/venv/bin/python" ]]; then
+  PYTHON_BIN="${REPO_ROOT}/venv/bin/python"
+else
+  echo "[ERROR] Python not found in ${REPO_ROOT}/venv or ${REPO_ROOT}/.venv"
+  echo "        Create with uv: uv venv --python 3.10 venv && uv pip install --python venv/bin/python -e ."
+  exit 1
+fi
+echo "PYTHON_BIN=${PYTHON_BIN}"
 
 # -----------------------------
 # Defaults (override via env)
@@ -29,14 +46,20 @@ GRAPH_NET="${GRAPH_NET:-False}"
 WANDB_MODE="${WANDB_MODE:-online}"
 WANDB_PROJECT="${WANDB_PROJECT:-cec-zsc-experiment}"
 WANDB_ENTITY="${WANDB_ENTITY:-m-personal-experiment}"
-WANDB_KEY_FILE="${WANDB_KEY_FILE:-${REPO_ROOT}/wandb_info/wandb_api_key}"
+if [[ -n "${WANDB_KEY_FILE:-}" ]]; then
+  WANDB_KEY_FILE="${WANDB_KEY_FILE}"
+elif [[ -f "${SCRIPT_DIR}/wandb_info/wandb_api_key" ]]; then
+  WANDB_KEY_FILE="${SCRIPT_DIR}/wandb_info/wandb_api_key"
+else
+  WANDB_KEY_FILE="${REPO_ROOT}/wandb_info/wandb_api_key"
+fi
 OVERWRITE_CKPT="${OVERWRITE_CKPT:-True}"
 SAVE_LEGACY_PKL="${SAVE_LEGACY_PKL:-True}"   # True => save old .pkl alongside orbax
 
 START_SEED="${START_SEED:-0}"
 NUM_SEEDS="${NUM_SEEDS:-5}"
 
-TOTAL_TIMESTEPS_PER_SEED="${TOTAL_TIMESTEPS_PER_SEED:-30000000}"  # 30M per seed
+TOTAL_TIMESTEPS_PER_SEED="${TOTAL_TIMESTEPS_PER_SEED:-3000000000}"  # 3000M per seed
 NUM_CKPTS="${NUM_CKPTS:-3}"                                            # ckpt_id: 0,1,2
 TIMESTEPS_PER_CKPT="${TIMESTEPS_PER_CKPT:-$((TOTAL_TIMESTEPS_PER_SEED / NUM_CKPTS))}"
 
@@ -83,7 +106,7 @@ for ((offset=0; offset<NUM_SEEDS; offset++)); do
     echo "[Seed ${seed}] Running ckpt_id=${ckpt} (${TIMESTEPS_PER_CKPT} steps chunk)"
 
     # Keep MAX_TRAIN_STEPS aligned with chunk size for LR/reward schedules.
-    python baselines/CEC/ippo_general.py \
+    "${PYTHON_BIN}" baselines/CEC/ippo_general.py \
       ENV_NAME=${ENV_NAME} \
       ENV_KWARGS.layout=${LAYOUT} \
       ENV_KWARGS.random_reset=${RANDOM_RESET} \

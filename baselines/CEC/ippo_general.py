@@ -290,6 +290,7 @@ def make_train(config, update_step=0):
         else config["CLIP_EPS"]
     )
     config["obs_dim"] = env.observation_space(env.agents[0]).shape
+    wandb_live_logging = {"enabled": str(config.get("WANDB_MODE", "disabled")).lower() != "disabled"}
 
     obs, state = env.reset(jax.random.PRNGKey(0), params={'random_reset_fn': config['ENV_KWARGS']['random_reset_fn']})
 
@@ -568,8 +569,7 @@ def make_train(config, update_step=0):
                 _update_epoch, update_state, None, config["UPDATE_EPOCHS"]
             )
             train_state = update_state[0]
-            metric = traj_batch.info
-            metric = jax.tree_map(
+            traj_info = jax.tree_map(
                 lambda x: x.reshape(
                     (config["NUM_STEPS"], config["NUM_ENVS"], env.num_agents)
                 ),
@@ -577,7 +577,7 @@ def make_train(config, update_step=0):
             )
             ratio_0 = loss_info[1][3].at[0,0].get().mean()
             loss_info = jax.tree_map(lambda x: x.mean(), loss_info)
-            metric["loss"] = {
+            loss_metric = {
                 "total_loss": loss_info[0],
                 "value_loss": loss_info[1][0],
                 "actor_loss": loss_info[1][1],
@@ -589,23 +589,32 @@ def make_train(config, update_step=0):
             }
             rng = update_state[-1]
 
-            def callback(metric):
-                wandb.log(
-                    {
-                        # the metrics have an agent dimension, but this is identical
-                        # for all agents so index into the 0th item of that dimension.
-                        "returns": metric["returns"],
-                        "env_step": metric["update_steps"]
-                        * config["NUM_ENVS"]
-                        * config["NUM_STEPS"],
-                        **metric["loss"],
-                    }
-                )
-            returns = metric["returned_episode_returns"][:, :, 0][
-                            metric["returned_episode"][:, :, 0].astype(jnp.int32)
+            def callback(log_metric):
+                if not wandb_live_logging["enabled"]:
+                    return
+                try:
+                    wandb.log(
+                        {
+                            "returns": float(log_metric["returns"]),
+                            "env_step": int(
+                                log_metric["update_steps"]
+                                * config["NUM_ENVS"]
+                                * config["NUM_STEPS"]
+                            ),
+                            **jax.tree_map(lambda x: float(x), log_metric["loss"]),
+                        }
+                    )
+                except BaseException as e:
+                    wandb_live_logging["enabled"] = False
+                    print(f"[WARN] Disabling in-loop W&B logging after callback failure: {type(e).__name__}: {e}")
+            returns = traj_info["returned_episode_returns"][:, :, 0][
+                            traj_info["returned_episode"][:, :, 0].astype(jnp.int32)
                         ].mean()
-            metric["returns"] = returns
-            metric["update_steps"] = update_steps
+            metric = {
+                "returns": returns,
+                "update_steps": update_steps,
+                "loss": loss_metric,
+            }
             jax.experimental.io_callback(callback, None, metric)
             update_steps = update_steps + 1
             runner_state = (train_state, env_state, last_obs, last_done, hstate, rng)  # hstate resets automatically
@@ -666,13 +675,28 @@ def main(config):
     # Snapshot run-time config for checkpoint reproducibility.
     # Keep this before environment init mutates layout from name -> dict.
     config_snapshot = copy.deepcopy(config)
-    wandb.init(
-        entity=config["ENTITY"],
-        project=config["PROJECT"],
-        tags=["IPPO", "RNN", "SP", "CEC"],
-        config=config,
-        mode=config["WANDB_MODE"]
-    )
+    try:
+        wandb.init(
+            entity=config["ENTITY"],
+            project=config["PROJECT"],
+            tags=["IPPO", "RNN", "SP", "CEC"],
+            config=config,
+            mode=config["WANDB_MODE"]
+        )
+    except wandb.errors.CommError as e:
+        if str(config.get("WANDB_MODE", "")).lower() == "online":
+            print(
+                "[WARN] W&B online init failed; falling back to disabled mode. "
+                f"Check ENTITY/PROJECT permissions. ({e})"
+            )
+            config["WANDB_MODE"] = "disabled"
+            wandb.init(
+                tags=["IPPO", "RNN", "SP", "CEC"],
+                config=config,
+                mode="disabled",
+            )
+        else:
+            raise
     filepath = f"ckpts/ippo/{config['ENV_NAME']}"
     if config["ENV_NAME"] == "overcooked":
         filepath += f"/{config['ENV_KWARGS']['layout']}"
